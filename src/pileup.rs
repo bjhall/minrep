@@ -1,7 +1,8 @@
 use std::collections::HashMap;
+use std::io::{Read, Seek};
 use std::path::Path;
 
-use rust_htslib::bam::{self, Read};
+use bam::pileup::AlnType;
 
 use crate::SnpHit;
 use crate::snps::Alleles;
@@ -57,8 +58,6 @@ impl PositionPileup {
 }
 
 
-
-
 pub struct PileupFilter {
     pub min_mapq: u8,
     pub min_baseq: u8,
@@ -85,8 +84,17 @@ impl Default for PileupFilter {
 
 
 pub fn pileup_positions(bam_path: impl AsRef<Path>, positions: &Vec<SnpHit>, filter: &PileupFilter) -> Result<Vec<PositionPileup>, Box<dyn std::error::Error>> {
-    let mut bam = bam::IndexedReader::from_path(bam_path)?;
-    bam.set_threads(1)?;
+    let mut reader = bam::IndexedReader::from_path(bam_path)?;
+
+    // Build contig name to ref_id map from the BAM header.
+    let ref_id_map: HashMap<String, u32> = {
+        let header = reader.header().clone();
+        (0..header.n_references() as u32)
+            .filter_map(|i| {
+                header.reference_name(i).map(|name: &str| (name.to_string(), i))
+            })
+            .collect()
+    };
 
     let mut results = Vec::with_capacity(positions.len());
 
@@ -96,7 +104,7 @@ pub fn pileup_positions(bam_path: impl AsRef<Path>, positions: &Vec<SnpHit>, fil
     for pos in positions {
         let pos1 = pos.subject_pos;
         if !positions_to_query.is_empty() && pos.subject_contig != prev_contig {
-            let mut contig_results = pileup_some_positions(&mut bam, prev_contig, &positions_to_query, filter)?;
+            let mut contig_results = pileup_some_positions(&mut reader, prev_contig, &ref_id_map, &positions_to_query, filter)?;
             results.append(&mut contig_results);
             positions_to_query.clear()
         }
@@ -106,7 +114,7 @@ pub fn pileup_positions(bam_path: impl AsRef<Path>, positions: &Vec<SnpHit>, fil
 
     // Leftovers
     if !positions_to_query.is_empty() {
-        let mut contig_results = pileup_some_positions(&mut bam, prev_contig, &positions_to_query, filter)?;
+        let mut contig_results = pileup_some_positions(&mut reader, prev_contig, &ref_id_map, &positions_to_query, filter)?;
         results.append(&mut contig_results);
     }
 
@@ -114,65 +122,84 @@ pub fn pileup_positions(bam_path: impl AsRef<Path>, positions: &Vec<SnpHit>, fil
 }
 
 
-fn pileup_some_positions(bam: &mut bam::IndexedReader, contig: &str, positions_to_query: &HashMap<u64, Alleles>, filter: &PileupFilter) -> Result<Vec<PositionPileup>, Box<dyn std::error::Error>> {
+fn pileup_some_positions<R: Read + Seek>(
+    reader: &mut bam::IndexedReader<R>,
+    contig: &str,
+    ref_id_map: &HashMap<String, u32>,
+    positions_to_query: &HashMap<u64, Alleles>,
+    filter: &PileupFilter,
+) -> Result<Vec<PositionPileup>, Box<dyn std::error::Error>> {
 
-    let first_pos = *positions_to_query.keys().min().unwrap();
-    let last_pos  = *positions_to_query.keys().max().unwrap();
+    let ref_id = *ref_id_map.get(contig)
+        .ok_or_else(|| format!("Contig '{}' not found in BAM header", contig))?;
 
-    bam.fetch((contig, first_pos, last_pos + 1))?; // FIXME: Handle errors here
+    let first_pos = *positions_to_query.keys().min().unwrap() as u32;
+    let last_pos  = *positions_to_query.keys().max().unwrap() as u32;
 
-    let mut pileups = bam.pileup();
-    pileups.set_max_depth(filter.max_depth);
+    let region = bam::Region::new(ref_id, first_pos, last_pos + 1);
+
+    let skip_secondary     = filter.skip_secondary;
+    let skip_supplementary = filter.skip_supplementary;
+    let skip_duplicates    = filter.skip_duplicates;
+    let skip_qcfail        = filter.skip_qcfail;
+    let min_mapq           = filter.min_mapq;
+
+    let mut viewer = reader.fetch_by(&region, move |rec| {
+        let flag = rec.flag();
+        if skip_secondary     && flag.is_secondary()           { return false; }
+        if skip_supplementary && flag.is_supplementary()       { return false; }
+        if skip_duplicates    && flag.is_duplicate()           { return false; }
+        if skip_qcfail        && flag.fails_quality_controls() { return false; }
+        if rec.mapq() < min_mapq                               { return false; }
+        true
+    })?;
+
+    let pileup = bam::pileup::Pileup::new(&mut viewer);
 
     let mut results: Vec<PositionPileup> = Vec::new();
 
-    for p in &mut pileups {
-        let p = p?;
+    for column in pileup {
+        let column = column?;
+        let ref_pos = column.ref_pos() as u64;
 
-        let Some(alleles) = positions_to_query.get(&(p.pos() as u64)) else {
+        let Some(alleles) = positions_to_query.get(&ref_pos) else {
             continue;
         };
 
         let mut result = PositionPileup {
             contig: contig.to_string(),
-            pos: p.pos() as u64 + 1,
-            depth: 0,
+            pos: ref_pos + 1,
+            depth: column.entries().len() as u32,
             pass_depth: 0,
             reads: Vec::new(),
         };
-        result.depth = p.depth();
 
-        for aln in p.alignments() {
-            let rec = aln.record();
-            // Read-level filters
-            if filter.skip_secondary     && rec.is_secondary()     { continue; }
-            if filter.skip_supplementary && rec.is_supplementary() { continue; }
-            if filter.skip_duplicates    && rec.is_duplicate()     { continue; }
-            if filter.skip_qcfail        && rec.is_quality_check_failed() { continue; }
-            if rec.mapq() < filter.min_mapq { continue; }
-
-            if aln.is_del() || aln.is_refskip() {
-                continue; // skip insertions and deletions
+        for entry in column.entries().iter().take(filter.max_depth as usize) {
+            // Skip deletions (no base present in the read at this position)
+            if entry.aln_type() == AlnType::Deletion {
+                continue;
             }
 
-            // qpos() is Some when the read has a real base here.
-            if let Some(qpos) = aln.qpos() {
-                let base = rec.seq()[qpos];
-                let base_qual = rec.qual()[qpos];
+            let Some(mut seq_iter) = entry.sequence() else { continue };
+            let Some(quals) = entry.qualities() else { continue };
 
-                if base != alleles.0 as u8 && base != alleles.1 as u8 {
-                    continue; // only use the pre-defined alleles
-                }
+            let base = match seq_iter.next() {
+                Some(b) => b,
+                None => continue,
+            };
+            let base_qual = quals[0];
 
-                if base_qual < filter.min_baseq {
-                    continue; // use only bases with
-                }
-                result.pass_depth += 1;
-
-                result.reads.push(ReadPileup {base, base_qual});
+            if base != alleles.0 as u8 && base != alleles.1 as u8 {
+                continue;
             }
+            if base_qual < filter.min_baseq {
+                continue;
+            }
+
+            result.pass_depth += 1;
+            result.reads.push(ReadPileup { base, base_qual });
         }
-        results.push(result)
+        results.push(result);
     }
 
     Ok(results)
