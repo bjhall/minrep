@@ -84,7 +84,9 @@ impl Default for PileupFilter {
 
 
 pub fn pileup_positions(bam_path: impl AsRef<Path>, positions: &Vec<SnpHit>, filter: &PileupFilter) -> Result<Vec<PositionPileup>, Box<dyn std::error::Error>> {
-    let mut reader = bam::IndexedReader::from_path(bam_path)?;
+    let mut reader = bam::bam_reader::IndexedReaderBuilder::new()
+        .additional_threads(2)
+        .from_path(bam_path)?;
 
     // Build contig name to ref_id map from the BAM header.
     let ref_id_map: HashMap<String, u32> = {
