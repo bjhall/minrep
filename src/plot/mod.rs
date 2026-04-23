@@ -39,7 +39,7 @@ fn magnitude(n: u64) -> u64 {
     magnitude
 }
 
-pub fn plot(data: Vec<f64>, output_path: &str) {
+pub fn plot(data: Vec<f64>, output_path: String) {
     let mut pixels = vec![255u8; (WIDTH * HEIGHT * 3) as usize];
 
     let num_bins = 200; // 0.005 bin size over [0, 1]

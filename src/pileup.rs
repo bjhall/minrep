@@ -7,6 +7,36 @@ use bam::pileup::AlnType;
 use crate::SnpHit;
 use crate::snps::Alleles;
 
+/// A SNP pair for co-occurrence analysis.
+pub struct PairQuery {
+    pub contig: String,
+    pub pos1: u64,  // 1-based
+    pub ref1: u8,
+    pub alt1: u8,
+    pub pos2: u64,  // 1-based
+    pub ref2: u8,
+    pub alt2: u8,
+}
+
+/// Co-occurrence count for one SNP pair.
+pub struct CooccurrenceResult {
+    pub contig: String,
+    pub pos1: u64,
+    pub pos2: u64,
+    pub reads_covering_both: u32,
+    pub cooccurrence_count: u32,
+}
+
+impl CooccurrenceResult {
+    pub fn frequency(&self) -> Option<f64> {
+        if self.reads_covering_both == 0 {
+            None
+        } else {
+            Some(self.cooccurrence_count as f64 / self.reads_covering_both as f64)
+        }
+    }
+}
+
 /// A single read's contribution at a pileup position.
 #[derive(Debug, Clone)]
 pub struct ReadPileup {
@@ -202,6 +232,132 @@ fn pileup_some_positions<R: Read + Seek>(
             result.reads.push(ReadPileup { base, base_qual });
         }
         results.push(result);
+    }
+
+    Ok(results)
+}
+
+/// Walk the CIGAR string to find the base and quality at a 0-based reference position.
+/// Returns None if the position is not covered (deletion, out of range, etc.).
+fn base_at_ref_pos(record: &bam::Record, ref_pos: u64) -> Option<(u8, u8)> {
+    use bam::record::cigar::Operation::*;
+    let start = record.start();
+    if start < 0 {
+        return None;
+    }
+    let mut ref_cur = start as u64;
+    if ref_pos < ref_cur {
+        return None;
+    }
+    let mut query_cur: usize = 0;
+    for (len, op) in record.cigar().iter() {
+        let len = len as u64;
+        match op {
+            AlnMatch | SeqMatch | SeqMismatch => {
+                if ref_pos < ref_cur + len {
+                    let offset = (ref_pos - ref_cur) as usize;
+                    let base = record.sequence().at_acgtn_only(query_cur + offset);
+                    let qual = record.qualities().raw()[query_cur + offset];
+                    return Some((base, qual));
+                }
+                ref_cur += len;
+                query_cur += len as usize;
+            }
+            Insertion | Soft => {
+                query_cur += len as usize;
+            }
+            Deletion | Skip => {
+                if ref_pos < ref_cur + len {
+                    return None;
+                }
+                ref_cur += len;
+            }
+            Hard | Padding => {}
+        }
+    }
+    None
+}
+
+/// For each pair in `pairs`, count how many reads cover both positions and carry both alt alleles.
+pub fn cooccurrence_for_pairs(
+    bam_path: impl AsRef<Path>,
+    pairs: &[PairQuery],
+    filter: &PileupFilter,
+) -> Result<Vec<CooccurrenceResult>, Box<dyn std::error::Error>> {
+    if pairs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut reader = bam::bam_reader::IndexedReaderBuilder::new()
+        .additional_threads(2)
+        .from_path(bam_path)?;
+
+    let ref_id_map: HashMap<String, u32> = {
+        let header = reader.header().clone();
+        (0..header.n_references() as u32)
+            .filter_map(|i| header.reference_name(i).map(|name: &str| (name.to_string(), i)))
+            .collect()
+    };
+
+    let skip_secondary = filter.skip_secondary;
+    let skip_supplementary = filter.skip_supplementary;
+    let skip_duplicates = filter.skip_duplicates;
+    let skip_qcfail = filter.skip_qcfail;
+    let min_mapq = filter.min_mapq;
+    let min_baseq = filter.min_baseq;
+
+    let mut results = Vec::with_capacity(pairs.len());
+
+    for pair in pairs {
+        let ref_id = match ref_id_map.get(&pair.contig) {
+            Some(id) => *id,
+            None => continue,
+        };
+
+        let pos1_0 = pair.pos1 - 1;
+        let pos2_0 = pair.pos2 - 1;
+        let region_start = pos1_0.min(pos2_0) as u32;
+        let region_end = pos1_0.max(pos2_0) as u32 + 1;
+        let region = bam::Region::new(ref_id, region_start, region_end);
+
+        let (reads_covering_both, cooccurrence_count) = {
+            let viewer = reader.fetch_by(&region, move |rec| {
+                let flag = rec.flag();
+                if skip_secondary     && flag.is_secondary()           { return false; }
+                if skip_supplementary && flag.is_supplementary()       { return false; }
+                if skip_duplicates    && flag.is_duplicate()           { return false; }
+                if skip_qcfail        && flag.fails_quality_controls() { return false; }
+                if rec.mapq() < min_mapq                               { return false; }
+                true
+            })?;
+
+            let mut rcb = 0u32;
+            let mut cc = 0u32;
+
+            for result in viewer {
+                let record = result?;
+                let Some((base1, qual1)) = base_at_ref_pos(&record, pos1_0) else { continue };
+                let Some((base2, qual2)) = base_at_ref_pos(&record, pos2_0) else { continue };
+                if qual1 < min_baseq || qual2 < min_baseq { continue; }
+                if (base1 != pair.ref1 && base1 != pair.alt1) || (base2 != pair.ref2 && base2 != pair.alt2) {
+                    continue;
+                }
+                rcb += 1;
+                if base1 == pair.alt1 && base2 == pair.alt2 {
+                    cc += 1;
+                }
+            }
+
+            (rcb, cc)
+        };
+
+        results.push(CooccurrenceResult {
+            contig: pair.contig.clone(),
+            pos1: pair.pos1,
+            pos2: pair.pos2,
+            reads_covering_both,
+            cooccurrence_count,
+        });
     }
 
     Ok(results)
