@@ -31,7 +31,7 @@ fn hline(pixels: &mut [u8], y: u32, x_left: u32, x_right: u32, r: u8, g: u8, b: 
 }
 
 fn magnitude(n: u64) -> u64 {
-    if n == 0 { return 0; }
+    if n == 0 { return 1; }
     let mut magnitude = 1u64;
     while magnitude * 10 <= n {
         magnitude *= 10;
@@ -89,7 +89,7 @@ pub fn plot(data: Vec<f64>, output_path: String) {
 
     // Determine a reasonable y-tick step size
     let mut y_tick_step_size = magnitude(max_count as u64);
-    if (max_count as u64) / y_tick_step_size < 4 {
+    if y_tick_step_size > 1 && (max_count as u64) / y_tick_step_size < 4 {
         y_tick_step_size /= 2
     }
 
